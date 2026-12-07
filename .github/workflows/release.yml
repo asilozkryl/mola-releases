@@ -11,6 +11,11 @@ on:
         description: Kaynak deposundaki sürüm etiketi (ör. v1.2.0)
         required: true
         type: string
+      macos_sertifikasiz:
+        description: macOS paketini Apple sertifikası olmadan imzala (güncelleyen herkese anahtarlık parolası sorulur)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -121,6 +126,70 @@ jobs:
             echo "args=--config src-tauri/tauri.release.conf.json" >> "$GITHUB_OUTPUT"
           fi
 
+      # macOS paketi Developer ID sertifikasıyla imzalanır ve Apple'ın noter onayından geçer.
+      # Sertifikasız (ad-hoc) imzada uygulamanın kimliği her derlemede değişir: macOS, WebKit'in
+      # anahtarlığa koyduğu "Mola WebCrypto Master Key" kaydını her güncellemeden sonra parolayla
+      # sorar, kayıt açılamazsa uçtan uca şifreleme anahtarı da açılamaz. Sertifikalı imzada kimlik
+      # ekip numarasına bağlıdır ve güncellemeyle değişmez.
+      # Sırlar: APPLE_CERTIFICATE (Developer ID Application sertifikası ve özel anahtarı, .p12,
+      # base64), APPLE_CERTIFICATE_PASSWORD (.p12 parolası), noter onayı için App Store Connect API
+      # anahtarı: APPLE_API_ISSUER (Issuer ID), APPLE_API_KEY (Key ID), APPLE_API_KEY_P8 (.p8 içeriği).
+      # Sırlardan biri eksikse iş durur: yanlışlıkla sertifikasız bir sürüm çıkmasın. Bilerek
+      # sertifikasız derlemek için iş akışı "macOS paketini sertifikasız imzala" işaretlenerek çalıştırılır.
+      # Değerler tauri-action adımına ortam değişkeni olarak geçer; Tauri sertifikayı geçici bir
+      # anahtarlığa kendisi yükler, imzalar, noter onayını bekler ve fişi pakete iliştirir.
+      - name: Apple imzası (macOS)
+        id: apple
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          UNSIGNED: ${{ inputs.macos_sertifikasiz }}
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          API_KEY: ${{ secrets.APPLE_API_KEY }}
+          API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          if [ "$UNSIGNED" = "true" ]; then
+            echo "::warning::macOS paketi sertifikasız imzalanıyor: güncelleyen her kullanıcıya anahtarlık parolası yeniden sorulur."
+            echo "mode=adhoc" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Boşluklar ve satır sonları ayıklanır: base64 çıktısı satırlara bölünmüş olabilir.
+          CERTIFICATE=$(printf '%s' "$CERTIFICATE" | tr -d '[:space:]')
+          API_ISSUER=$(printf '%s' "$API_ISSUER" | tr -d '[:space:]')
+          API_KEY=$(printf '%s' "$API_KEY" | tr -d '[:space:]')
+          CERTIFICATE_PASSWORD=${CERTIFICATE_PASSWORD%$'\n'}
+          # Ayıklanmış değerler sırların kendisiyle aynı olmayabilir; kayıtlarda ayrıca gizlenir.
+          for value in "$CERTIFICATE" "$CERTIFICATE_PASSWORD" "$API_ISSUER" "$API_KEY"; do
+            [ -z "$value" ] || echo "::add-mask::$value"
+          done
+
+          missing=""
+          for name in CERTIFICATE CERTIFICATE_PASSWORD API_ISSUER API_KEY API_KEY_P8; do
+            [ -n "${!name}" ] || missing="$missing APPLE_$name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Eksik sır:$missing. macOS paketi sertifikasız çıkmasın diye iş durduruldu. Sırları ekle ya da iş akışını \"macOS paketini sertifikasız imzala\" işaretli çalıştır."
+            exit 1
+          fi
+
+          key_path="$RUNNER_TEMP/AuthKey_$API_KEY.p8"
+          printf '%s\n' "$API_KEY_P8" > "$key_path"
+          chmod 600 "$key_path"
+
+          put() { printf '%s<<MOLA_DEGER_SONU\n%s\nMOLA_DEGER_SONU\n' "$1" "$2" >> "$GITHUB_ENV"; }
+          put APPLE_CERTIFICATE "$CERTIFICATE"
+          put APPLE_CERTIFICATE_PASSWORD "$CERTIFICATE_PASSWORD"
+          # Yapılandırmadaki sertifikasız imza ayarını ("-") ezer. Sertifikanın adında bu söz geçmelidir:
+          # başka türde bir sertifika (Apple Development gibi) yüklenmişse derleme burada durur.
+          put APPLE_SIGNING_IDENTITY "Developer ID Application"
+          put APPLE_API_ISSUER "$API_ISSUER"
+          put APPLE_API_KEY "$API_KEY"
+          put APPLE_API_KEY_PATH "$key_path"
+          echo "mode=developer-id" >> "$GITHUB_OUTPUT"
+
       - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -137,6 +206,52 @@ jobs:
           # tek seferde üretilir; platformlar aynı dosyayı ayrı ayrı güncellemeye çalışmaz.
           uploadUpdaterJson: false
           uploadWorkflowArtifacts: true
+
+      # İmzanın gerçekten istenen türde olduğu paketin kendisinden doğrulanır. Bu adım düşerse sürüm
+      # taslak kalır, yayımlanmaz.
+      - name: macOS imzasını doğrula
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MODE: ${{ steps.apple.outputs.mode }}
+          BUNDLE_DIR: desktop/src-tauri/target/release/bundle/macos
+        run: |
+          check() {
+            local app=$1 info
+            echo "== $(basename "$app")"
+            /usr/bin/codesign --verify --deep --strict "$app"
+            info=$(/usr/bin/codesign -dvv "$app" 2>&1)
+            # Özet: sertifika sahibinin adı ve ekip numarası kısaltılır.
+            echo "$info" | grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp)=|flags=' | sed -E 's/^(Authority=[^:]+):.*/\1: …/; s/^(TeamIdentifier=)[A-Z0-9]{10}$/\1…/'
+            if [ "$MODE" != "developer-id" ]; then
+              return 0
+            fi
+            grep -q '^Authority=Developer ID Application: ' <<< "$info" ||
+              { echo "::error::$(basename "$app") Developer ID sertifikasıyla imzalanmamış."; return 1; }
+            grep -Eq '^TeamIdentifier=[A-Z0-9]{10}$' <<< "$info" ||
+              { echo "::error::$(basename "$app") imzasında ekip kimliği yok."; return 1; }
+            grep -Eq 'flags=0x[0-9a-f]+\([a-z,-]*runtime[a-z,-]*\)' <<< "$info" ||
+              { echo "::error::$(basename "$app") sıkılaştırılmış çalışma zamanıyla (hardened runtime) imzalanmamış."; return 1; }
+            # Noter onayının fişi pakete iliştirilmiş olmalı: kullanıcı çevrimdışıyken de açılır.
+            xcrun stapler validate "$app" ||
+              { echo "::error::$(basename "$app") noter onayından geçmemiş ya da fişi iliştirilmemiş."; return 1; }
+          }
+
+          bundle_dir=$BUNDLE_DIR
+          [ -d "$bundle_dir" ] || { echo "::error::macOS paket klasörü bulunamadı: $bundle_dir"; exit 1; }
+          app=$(find "$bundle_dir" -maxdepth 1 -type d -name '*.app' -print -quit)
+          [ -n "$app" ] || { echo "::error::macOS uygulama paketi bulunamadı."; exit 1; }
+          check "$app"
+
+          # Güncelleme arşivi, kurulu uygulamaların indirip yerine koyduğu dosyadır: ayrıca açılıp denetlenir.
+          archive=$(find "$bundle_dir" -maxdepth 1 -type f -name '*.app.tar.gz' -print -quit)
+          if [ -n "$archive" ]; then
+            unpacked=$(mktemp -d)
+            tar -xzf "$archive" -C "$unpacked"
+            check "$(find "$unpacked" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          elif [ "$MODE" = "developer-id" ]; then
+            echo "::warning::Güncelleme arşivi (.app.tar.gz) bulunamadı; yalnızca uygulama paketi denetlendi."
+          fi
 
   server:
     name: Sunucu (${{ matrix.name }})
