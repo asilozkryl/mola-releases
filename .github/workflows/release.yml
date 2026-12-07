@@ -138,10 +138,21 @@ jobs:
       # sertifikasız derlemek için iş akışı "macOS paketini sertifikasız imzala" işaretlenerek çalıştırılır.
       # Değerler tauri-action adımına ortam değişkeni olarak geçer; Tauri sertifikayı geçici bir
       # anahtarlığa kendisi yükler, imzalar, noter onayını bekler ve fişi pakete iliştirir.
+      #
+      # Ön denetim: sırlar derlemeden önce, saniyeler içinde sınanır. Yanlış bir sır eskiden ancak
+      # dakikalar süren derlemeden sonra, imzalama ya da noter adımında ve okunaksız bir iletiyle
+      # ortaya çıkıyordu (1.12.1 üç denemede çıktı). Sınananlar: Issuer ID, Key ID ve .p8 biçimi;
+      # üçünün Apple'da birlikte geçerli olması (notarytool history); .p12 dosyasının parolasıyla
+      # geçici bir anahtarlığa yüklenebilmesi ve içinde Developer ID Application kimliği bulunması.
+      # Bulunan bütün sorunlar tek koşuda bildirilir. Kayıtlara sır değeri yazılmaz; sertifika
+      # sahibinin adı, kuruluş alanı ve ekip kimliği de bu işin sonraki kayıtlarında gizlenir
+      # (Tauri imzalarken bunları açık yazar).
       - name: Apple imzası (macOS)
         id: apple
         if: runner.os == 'macOS'
         shell: bash
+        # Ön denetim Apple'a bağlanır; yanıt gelmezse iş burada takılı kalmaz.
+        timeout-minutes: 5
         env:
           UNSIGNED: ${{ inputs.macos_sertifikasiz }}
           CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -175,9 +186,137 @@ jobs:
             exit 1
           fi
 
-          key_path="$RUNNER_TEMP/AuthKey_$API_KEY.p8"
-          printf '%s\n' "$API_KEY_P8" > "$key_path"
-          chmod 600 "$key_path"
+          # ---- Ön denetim ----
+          sorun=0
+          hata() { echo "::error::$1"; sorun=1; }
+          # Bir değeri ve dört harften uzun sözcüklerini bu işin sonraki bütün kayıtlarında gizler.
+          gizle() {
+            local value=$1 word words
+            [ -n "$value" ] || return 0
+            echo "::add-mask::$value"
+            read -r -a words <<< "$value"
+            for word in "${words[@]}"; do
+              if [ "${#word}" -ge 4 ] && [ "$word" != "$value" ]; then echo "::add-mask::$word"; fi
+            done
+          }
+
+          # 1) Biçim: notarytool biçimsiz değerde ne olduğunu söylemez (tireyle başlayan bir Issuer ID
+          #    için yalnızca "Invalid option" der).
+          bicim=1
+          if ! LC_ALL=C grep -Eq '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' <<< "$API_ISSUER"; then
+            bicim=0
+            ipucu=""
+            case "$API_ISSUER" in
+              -*) ipucu=" Sırdaki değer tireyle başlıyor: .p8 dosyasının içeriği bu sırra yazılmış olabilir." ;;
+              ??????????) ipucu=" Sırdaki değer 10 karakter: Key ID ya da ekip kimliği bu sırra yazılmış olabilir." ;;
+            esac
+            hata "APPLE_API_ISSUER bir Issuer ID değil: 8-4-4-4-12 biçiminde, 36 karakterlik onaltılık bir UUID olmalı. App Store Connect → Users and Access → Integrations → App Store Connect API sayfasında, anahtar listesinin üstünde yazar; Key ID'den ve ekip kimliğinden ayrı bir değerdir.$ipucu"
+          fi
+          if ! LC_ALL=C grep -Eq '^[A-Z0-9]{10}$' <<< "$API_KEY"; then
+            bicim=0
+            hata "APPLE_API_KEY bir Key ID değil: tam 10 karakter, yalnızca büyük harf ve rakam olmalı. Anahtar dosyasının adındaki kimliktir (AuthKey_<Key ID>.p8); App Store Connect'te anahtarın satırında da yazar."
+          fi
+          if [[ $API_KEY_P8 != "-----BEGIN PRIVATE KEY-----"* ]]; then
+            bicim=0
+            hata "APPLE_API_KEY_P8 \"-----BEGIN PRIVATE KEY-----\" satırıyla başlamıyor: sır, Apple'dan inen AuthKey_….p8 dosyasının içeriğinin tamamı olmalı (base64'e çevrilmeden, başlık ve bitiş satırlarıyla)."
+          elif [[ $API_KEY_P8 != *"-----END PRIVATE KEY-----"* ]]; then
+            bicim=0
+            hata "APPLE_API_KEY_P8 yarım: \"-----END PRIVATE KEY-----\" satırı yok. Çok satırlı anahtar gh secret set sorusuna yapıştırılamaz (yalnızca ilk satır kaydedilir); dosyanın kendisi standart girdiden verilmeli."
+          fi
+
+          # 2) Sertifika: Tauri'nin yapacağı gibi geçici bir anahtarlığa yüklenir.
+          work=$(mktemp -d "$RUNNER_TEMP/apple-on-denetim.XXXXXX")
+          keychain="$work/on-denetim.keychain-db"
+          trap 'security delete-keychain "$keychain" > /dev/null 2>&1 || true; rm -rf "$work"' EXIT
+          keychain_password=$(uuidgen)
+          # macOS'un base64 aracı bozuk girdide de hata vermez; bozuk dosyayı aşağıdaki yükleme yakalar.
+          printf '%s' "$CERTIFICATE" | base64 --decode > "$work/sertifika.p12" 2> /dev/null || true
+          security create-keychain -p "$keychain_password" "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          if ! out=$(security import "$work/sertifika.p12" -f pkcs12 -P "$CERTIFICATE_PASSWORD" -k "$keychain" 2>&1); then
+            if grep -qi 'passphrase' <<< "$out"; then
+              ipucu=""
+              if LC_ALL=C grep -q '[^ -~]' <<< "$CERTIFICATE_PASSWORD"; then
+                ipucu=" Sırdaki parola ASCII dışı (ya da görünmeyen) bir karakter içeriyor: neden büyük olasılıkla bu."
+              fi
+              hata "APPLE_CERTIFICATE (.p12), APPLE_CERTIFICATE_PASSWORD ile açılamadı (macOS: \"passphrase you entered is not correct\"). macOS bu iletiyi üç durumda da verir: parola sırrı yanlış; .p12 boş parolayla dışa aktarılmış; ya da parola doğru ama ASCII dışı harf içeriyor (ş, ö, ı gibi). Son iki durumda .p12 dosyasını boş olmayan, yalnızca ASCII harf ve rakamdan oluşan bir parolayla yeniden dışa aktar ve iki sırrı birlikte güncelle.$ipucu"
+            else
+              hata "APPLE_CERTIFICATE bir .p12 dosyası olarak okunamadı (macOS: $(tr '\n' ' ' <<< "${out#security: }")). Sır, sertifikayı ve özel anahtarını içeren .p12 dosyasının base64 hali olmalı."
+            fi
+          else
+            kimlikler=$(security find-identity -p codesigning "$keychain" 2>&1 || true)
+            # Sertifika sahibinin adı, kuruluş alanı (addan ayrı yazılmış olabilir) ve ekip kimliği.
+            desen='"Developer ID Application: (.*) \(([A-Z0-9]+)\)"'
+            while IFS= read -r line; do
+              if [[ $line =~ $desen ]]; then
+                gizle "${BASH_REMATCH[1]}"
+                gizle "${BASH_REMATCH[2]}"
+              fi
+            done <<< "$kimlikler"
+            ozne=$(security find-certificate -c "Developer ID Application: " -p "$keychain" 2> /dev/null |
+              /usr/bin/openssl x509 -noout -subject -nameopt multiline,utf8,-esc_msb 2> /dev/null || true)
+            while IFS= read -r line; do
+              case "$line" in
+                *commonName*=*)
+                  value=${line#*= }
+                  value=${value#Developer ID Application: }
+                  gizle "${value% (*)}"
+                  ;;
+                *organizationName*=* | *organizationalUnitName*=* | *userId*=*) gizle "${line#*= }" ;;
+              esac
+            done <<< "$ozne"
+
+            if ! grep -q '"Developer ID Application: ' <<< "$kimlikler"; then
+              hata "APPLE_CERTIFICATE içinde \"Developer ID Application\" kimliği yok: .p12, Developer ID Application sertifikasını özel anahtarıyla birlikte içermeli. Apple Development ya da Apple Distribution sertifikası olmaz; özel anahtarı olmayan bir sertifikadan (.cer) üretilmiş .p12 de kimlik sayılmaz."
+            else
+              gecerli=$(security find-identity -v -p codesigning "$keychain" 2>&1 || true)
+              if ! grep -q '"Developer ID Application: ' <<< "$gecerli"; then
+                echo "::warning::Developer ID Application sertifikası bu makinede geçerli sayılmadı (süresi dolmuş, iptal edilmiş ya da Apple'ın ara sertifikası eksik olabilir). İmzalama adımı düşerse önce buna bak."
+              fi
+              echo "Sertifika: .p12 parolasıyla yüklendi, Developer ID Application kimliği bulundu."
+            fi
+          fi
+
+          # 3) Noter kimlik bilgileri: üç değer Apple'a birlikte doğrulatılır. Biçim tutmuyorsa sorulmaz.
+          key_path=""
+          if [ "$bicim" = 1 ]; then
+            key_path="$RUNNER_TEMP/AuthKey_$API_KEY.p8"
+            printf '%s\n' "$API_KEY_P8" > "$key_path"
+            chmod 600 "$key_path"
+            deneme=1
+            while :; do
+              if out=$(xcrun notarytool history --key "$key_path" --key-id "$API_KEY" --issuer "$API_ISSUER" --output-format json 2>&1); then
+                echo "Noter: Apple, App Store Connect API anahtarını kabul etti."
+                break
+              fi
+              # Yanıtın ilk satırları; sır değerleri kayıtlarda zaten gizlenir.
+              ozet=$(head -n 2 <<< "$out" | tr '\n' ' ')
+              if grep -Eq 'status code: 401|Unauthenticated' <<< "$out"; then
+                hata "Apple noter kimlik bilgilerini reddetti (401 Unauthenticated): APPLE_API_ISSUER, APPLE_API_KEY ve APPLE_API_KEY_P8 birlikte geçerli bir App Store Connect API anahtarı etmiyor. Olası nedenler: .p8 dosyası App Store Connect API anahtarı değil (ör. bildirimler için indirilen APNs anahtarı; dosya adı kalıbı ve boyutu aynıdır); Key ID bu dosyanın kimliği değil; Issuer ID başka bir hesaba ait; anahtar iptal edilmiş; ya da anahtar \"Individual Keys\" türünde (noter onayı Team Keys altında üretilmiş bir anahtar ister)."
+                break
+              fi
+              if grep -Eq 'invalidPEMDocument|invalidASN1Object' <<< "$out"; then
+                hata "APPLE_API_KEY_P8 okunamadı (notarytool: $ozet): anahtarın içeriği bozuk ya da eksik. Sır, Apple'dan inen AuthKey_….p8 dosyasının değiştirilmemiş içeriği olmalı."
+                break
+              fi
+              if grep -Eq 'status code: 4[0-9][0-9]' <<< "$out"; then
+                hata "Apple isteği geri çevirdi (notarytool: $ozet). Anahtar tanındı ama kullanılamıyor: hesapta onay bekleyen bir sözleşme olabilir ya da anahtarın yetkisi yetmiyor olabilir."
+                break
+              fi
+              if [ "$deneme" -ge 3 ]; then
+                hata "Noter kimlik bilgileri Apple'a doğrulatılamadı (notarytool: $ozet). Üç denemede de yanıt alınamadı; Apple'ın noter hizmetine ulaşılamıyor olabilir."
+                break
+              fi
+              deneme=$((deneme + 1))
+              sleep 10
+            done
+          fi
+
+          if [ "$sorun" != 0 ]; then
+            [ -z "$key_path" ] || rm -f "$key_path"
+            echo "Apple sırları ön denetimden geçmedi; derleme başlatılmadı. Sırlar düzeltilince yalnızca düşen işi yeniden çalıştırmak yeter."
+            exit 1
+          fi
 
           put() { printf '%s<<MOLA_DEGER_SONU\n%s\nMOLA_DEGER_SONU\n' "$1" "$2" >> "$GITHUB_ENV"; }
           put APPLE_CERTIFICATE "$CERTIFICATE"
@@ -207,6 +346,88 @@ jobs:
           uploadUpdaterJson: false
           uploadWorkflowArtifacts: true
 
+      # Tauri yalnızca uygulamayı (.app) noter onayından geçirir ve fişi ona iliştirir; DMG imzalı ama
+      # fişsiz çıkar (1.12.1'de böyleydi: "spctl -t open" DMG için "Unnotarized Developer ID" diyordu).
+      # Apple en dıştaki paketin de onaylanmasını ister: DMG ayrıca gönderilir, fişi iliştirilir ve
+      # tauri-action'ın sürüme yüklediği fişsiz dosyanın yerine konur. Bu adım "desktop" işinin
+      # içindedir; "publish" işi sağlamaları (SHA256SUMS.txt) ancak bu iş bittikten sonra üretir.
+      # Güncelleme arşivine (.app.tar.gz) ve .sig dosyalarına dokunulmaz: kurulu uygulamalar DMG'yi
+      # değil arşivi indirir (latest.json'daki darwin satırları arşivden üretilir).
+      # İş akışı eserlerindeki (artifact) DMG, tauri-action'ın yüklediği fişsiz kopya olarak kalır.
+      - name: DMG noter onayı (macOS)
+        if: runner.os == 'macOS' && steps.apple.outputs.mode == 'developer-id'
+        shell: bash
+        timeout-minutes: 45
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DMG_DIR: desktop/src-tauri/target/release/bundle/dmg
+        run: |
+          [ -d "$DMG_DIR" ] || { echo "::error::DMG klasörü bulunamadı: $DMG_DIR"; exit 1; }
+          count=$(find "$DMG_DIR" -maxdepth 1 -type f -name '*.dmg' | wc -l | tr -d '[:space:]')
+          [ "$count" = 1 ] || { echo "::error::$DMG_DIR içinde tek bir DMG bekleniyordu, $count bulundu."; exit 1; }
+          dmg=$(find "$DMG_DIR" -maxdepth 1 -type f -name '*.dmg' -print -quit)
+          name=$(basename "$dmg")
+          # Fiş dosyanın içine yazılır; DMG'nin güncelleme imzası olsaydı geçersiz kalırdı.
+          [ ! -e "$dmg.sig" ] || { echo "::error::$name için güncelleme imzası (.sig) var; fiş iliştirmek imzayı geçersiz kılar. Bu adım gözden geçirilmeli."; exit 1; }
+
+          # Yerine konacak dosya sürümde aynı adla durmalı; arşiv ve imzası sonradan karşılaştırılır.
+          assets() { gh release view "$TAG" --json assets -q '.assets[] | "\(.id) \(.size) \(.name)"'; }
+          before=$(assets)
+          names=$(cut -d' ' -f3- <<< "$before")
+          grep -Fxq -- "$name" <<< "$names" ||
+            { echo "::error::Sürümde $name adlı dosya yok: tauri-action DMG'yi başka bir adla yüklemiş olmalı. Fişli DMG yerine konamadı."; exit 1; }
+          archive_before=$(grep -E '\.app\.tar\.gz(\.sig)?$' <<< "$before" || true)
+
+          echo "DMG Apple'ın noter hizmetine gönderiliyor: $name"
+          if ! result=$(xcrun notarytool submit "$dmg" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait --timeout 30m --output-format json); then
+            [ -z "$result" ] || echo "$result"
+            echo "::error::DMG noter onayına gönderilemedi ya da Apple 30 dakika içinde yanıtlamadı. Uygulamanın kendisi onaylı; işi yeniden çalıştırmak yeter."
+            exit 1
+          fi
+          # notarytool, Apple reddettiğinde de 0 ile dönebilir: karar yanıttaki durumdan okunur.
+          id=$(jq -r '.id // empty' <<< "$result" 2> /dev/null || true)
+          status=$(jq -r '.status // empty' <<< "$result" 2> /dev/null || true)
+          echo "Noter yanıtı: ${status:-okunamadı} (gönderim: ${id:-bilinmiyor})"
+          if [ "$status" = "In Progress" ]; then
+            echo "::error::Apple'ın noter hizmeti DMG için 30 dakikada sonuç vermedi (durum: In Progress). İşi yeniden çalıştırmak yeter."
+            exit 1
+          elif [ "$status" != "Accepted" ] && [ -n "$id" ]; then
+            # Apple'ın ret gerekçesi noter kaydındadır.
+            xcrun notarytool log "$id" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" || true
+            echo "::error::Apple DMG'yi onaylamadı (durum: ${status:-bilinmiyor}). Gerekçe yukarıdaki noter kaydında."
+            exit 1
+          elif [ "$status" != "Accepted" ]; then
+            echo "$result"
+            echo "::error::notarytool'un yanıtı okunamadı (yukarıda); DMG'nin onaylandığı doğrulanamadı."
+            exit 1
+          fi
+
+          # Fiş Apple'ın dağıtım ağına onaydan birkaç saniye sonra düşebilir: birkaç kez denenir.
+          stapled=0
+          for attempt in 1 2 3 4 5; do
+            if xcrun stapler staple "$dmg"; then
+              stapled=1
+              break
+            fi
+            [ "$attempt" = 5 ] || { echo "Fiş henüz alınamadı ($attempt/5); 20 saniye sonra yeniden denenecek."; sleep 20; }
+          done
+          [ "$stapled" = 1 ] || { echo "::error::Noter fişi $name dosyasına iliştirilemedi (Apple onayladı, fiş indirilemedi). İşi yeniden çalıştırmak yeter."; exit 1; }
+
+          # tauri-action'ın yüklediği fişsiz dosyanın yerine fişlisi konur ve sürümden geri indirilip
+          # yerel dosyayla karşılaştırılır.
+          gh release upload "$TAG" "$dmg" --clobber
+          check_dir=$(mktemp -d)
+          gh release download "$TAG" --pattern "$name" --dir "$check_dir"
+          local_sum=$(shasum -a 256 "$dmg" | cut -d' ' -f1)
+          remote_sum=$(shasum -a 256 "$check_dir/$name" | cut -d' ' -f1)
+          [ "$local_sum" = "$remote_sum" ] ||
+            { echo "::error::Sürümdeki $name fişli dosyayla aynı değil (yerel $local_sum, sürümde $remote_sum)."; exit 1; }
+          after=$(assets)
+          archive_after=$(grep -E '\.app\.tar\.gz(\.sig)?$' <<< "$after" || true)
+          [ "$archive_before" = "$archive_after" ] ||
+            { echo "::error::DMG değiştirilirken sürümdeki güncelleme arşivi ya da imzası da değişti; latest.json bu dosyalara dayanır."; exit 1; }
+          echo "Sürümdeki $name artık noter fişi iliştirilmiş dosya (sha256 $local_sum)."
+
       # İmzanın gerçekten istenen türde olduğu paketin kendisinden doğrulanır. Bu adım düşerse sürüm
       # taslak kalır, yayımlanmaz.
       - name: macOS imzasını doğrula
@@ -215,14 +436,17 @@ jobs:
         env:
           MODE: ${{ steps.apple.outputs.mode }}
           BUNDLE_DIR: desktop/src-tauri/target/release/bundle/macos
+          DMG_DIR: desktop/src-tauri/target/release/bundle/dmg
         run: |
+          # Sertifika sahibinin adı ve ekip numarası kısaltılır.
+          kisalt() { sed -E 's/^((Authority|origin)=[^:]+):.*/\1: …/; s/^(TeamIdentifier=)[A-Z0-9]{10}$/\1…/'; }
+
           check() {
             local app=$1 info
             echo "== $(basename "$app")"
             /usr/bin/codesign --verify --deep --strict "$app"
             info=$(/usr/bin/codesign -dvv "$app" 2>&1)
-            # Özet: sertifika sahibinin adı ve ekip numarası kısaltılır.
-            echo "$info" | grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp)=|flags=' | sed -E 's/^(Authority=[^:]+):.*/\1: …/; s/^(TeamIdentifier=)[A-Z0-9]{10}$/\1…/'
+            echo "$info" | grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp)=|flags=' | kisalt
             if [ "$MODE" != "developer-id" ]; then
               return 0
             fi
@@ -235,6 +459,32 @@ jobs:
             # Noter onayının fişi pakete iliştirilmiş olmalı: kullanıcı çevrimdışıyken de açılır.
             xcrun stapler validate "$app" ||
               { echo "::error::$(basename "$app") noter onayından geçmemiş ya da fişi iliştirilmemiş."; return 1; }
+          }
+
+          # DMG kullanıcının indirdiği dosyadır: imzası, fişi ve Gatekeeper'ın kararı ayrıca denetlenir.
+          check_dmg() {
+            local dmg=$1 info verdict
+            echo "== $(basename "$dmg")"
+            /usr/bin/codesign --verify --strict "$dmg"
+            info=$(/usr/bin/codesign -dvv "$dmg" 2>&1)
+            echo "$info" | grep -E '^(Identifier|Format|Authority|TeamIdentifier|Timestamp)=' | kisalt
+            grep -q '^Authority=Developer ID Application: ' <<< "$info" ||
+              { echo "::error::$(basename "$dmg") Developer ID sertifikasıyla imzalanmamış."; return 1; }
+            xcrun stapler validate "$dmg" ||
+              { echo "::error::$(basename "$dmg") dosyasına noter fişi iliştirilmemiş."; return 1; }
+            # Gatekeeper'ın indirilen bir disk görüntüsüne uyguladığı değerlendirme.
+            verdict=$(spctl -a -vv -t open --context context:primary-signature "$dmg" 2>&1 || true)
+            echo "$verdict" | kisalt
+            if grep -q ': rejected' <<< "$verdict"; then
+              echo "::error::Gatekeeper $(basename "$dmg") dosyasını reddediyor."
+              return 1
+            fi
+            if grep -q ': accepted' <<< "$verdict" && grep -q '^source=Notarized Developer ID$' <<< "$verdict"; then
+              return 0
+            fi
+            # Ne ret ne de noter onaylı kabul: koşucuda Gatekeeper kapalı olabilir ya da spctl
+            # çalışmamıştır. Fiş yukarıda stapler ile doğrulandığı için sürüm durdurulmaz.
+            echo "::warning::spctl, $(basename "$dmg") için beklenen \"accepted / Notarized Developer ID\" yanıtını vermedi (koşucuda Gatekeeper kapalı olabilir). Fiş stapler ile doğrulandı; yayımlanan DMG'yi bir Mac'te spctl ile ayrıca denetle."
           }
 
           bundle_dir=$BUNDLE_DIR
@@ -251,6 +501,12 @@ jobs:
             check "$(find "$unpacked" -maxdepth 1 -type d -name '*.app' -print -quit)"
           elif [ "$MODE" = "developer-id" ]; then
             echo "::warning::Güncelleme arşivi (.app.tar.gz) bulunamadı; yalnızca uygulama paketi denetlendi."
+          fi
+
+          if [ "$MODE" = "developer-id" ]; then
+            dmg=$(find "$DMG_DIR" -maxdepth 1 -type f -name '*.dmg' -print -quit 2> /dev/null || true)
+            [ -n "$dmg" ] || { echo "::error::DMG bulunamadı: $DMG_DIR"; exit 1; }
+            check_dmg "$dmg"
           fi
 
   server:
